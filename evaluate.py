@@ -1,4 +1,4 @@
-"""Evaluate every saved ECHO-AV seed using the shared validation threshold."""
+"""Evaluate every saved ECHO-AV seed using the shared validation thresholds."""
 import argparse
 import json
 from pathlib import Path
@@ -6,13 +6,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from cwc import decode, scores
+from model.cwc import decode, scores
 from data import Split
 from metrics import evaluate
 from model import EchoAV
 
 
-def evaluate_seed(data, checkpoint, seed, tau, device, output):
+def evaluate_seed(data, checkpoint, seed, tau_v, tau, device, output):
     ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if (ck["dataset"], ck["seed"], ck["vocab"], ck["dim"]) != (
             data.dataset, seed, data.names, data.dim):
@@ -20,7 +20,7 @@ def evaluate_seed(data, checkpoint, seed, tau, device, output):
     model = EchoAV(data.dataset, data.dim).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
-    name, q = scores(model, data, ck["stats"])
+    name, q = scores(model, data, ck["stats"], tau_v)
     pred = decode(name, q, data.valid, data.bg, tau)
 
     # Multiple AVE-OV annotations of one video must share the prediction.
@@ -31,7 +31,7 @@ def evaluate_seed(data, checkpoint, seed, tau, device, output):
     metrics, rows = evaluate(name, pred == name[:, None], data)
     extra = {} if data.row_class is None else {"cls_name": data.row_class}
     np.savez_compressed(output / f"seed{seed}.npz", name=name, pred=pred, trace=q,
-                        tau=tau, vid=data.ids, vocab=data.names + ["other"],
+                        tau_v=tau_v, tau=tau, vid=data.ids, vocab=data.names + ["other"],
                         lengths=data.lengths, scores=rows, **extra)
     print(f"Seed {seed}  epoch {ck['epoch']}  Total Avg {100*metrics['total'][3]:.3f}")
     return dict(seed=seed, epoch=ck["epoch"], metrics=metrics)
@@ -65,14 +65,14 @@ def main():
     data = Split(cfg["dataset"], args.split, device, args.probe)
     if args.split == "test" and set(cfg["fit_ids"]).intersection(data.ids):
         raise ValueError("Fitting and test videos overlap")
-    tau = cfg["tau"]
+    tau_v, tau = cfg["tau_v"], cfg["tau"]
     output = args.run / args.split
     output.mkdir(exist_ok=True)
-    print(f"{data.dataset} {args.split}  CWC threshold {tau}")
-    results = [evaluate_seed(data, args.run / f"seed{s}" / "best.pt", s, tau, device, output)
+    print(f"{data.dataset} {args.split}  vote threshold {tau_v}  CWC threshold {tau}")
+    results = [evaluate_seed(data, args.run / f"seed{s}" / "best.pt", s, tau_v, tau, device, output)
                for s in cfg["seeds"]]
     mean, std = summarize(results)
-    report = dict(dataset=data.dataset, split=data.split, tau=tau, seeds=results,
+    report = dict(dataset=data.dataset, split=data.split, tau_v=tau_v, tau=tau, seeds=results,
                   columns=["Acc", "Seg-F1", "Eve-F1", "Avg"], mean=mean, sample_sd=std)
     (output / "metrics.json").write_text(
         json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")

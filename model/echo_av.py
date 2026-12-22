@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from jso import JSO
+from .jso import JSO
 
 
 class Evidence(NamedTuple):

@@ -8,9 +8,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from cwc import batches, scores
+from model.cwc import batches, scores
 from data import AVE, BENCH, DATASETS, Split
-from jso import DEFAULTS
+from model.jso import TEMPERATURE
 from metrics import evaluate, per_video
 from model import EchoAV
 
@@ -46,8 +46,8 @@ def select_threshold(model, data):
     return dict(g_stats=gs, s_stats=ss), chosen, best
 
 
-def calibrate_cwc(val, tracks):
-    """Choose a single CWC threshold across seeds, grouping rows by video ID."""
+def calibrate(val, tracks):
+    """Maximize the mean development Avg across seeds, grouping rows by video ID."""
     if val.split != "val":
         raise ValueError("CWC calibration requires validation data")
 
@@ -123,9 +123,17 @@ def fit(train, val, args, seed, device, dest):
         print(f"seed {seed} epoch {epoch:02d}  val Avg {100*avg:.3f}"
               f"  HM {100*metrics['hm']:.3f}  best epoch {best_epoch}", flush=True)
     save_json(dest / "history.json", dict(best_epoch=best_epoch, history=history))
-    ck = torch.load(dest / "best.pt", map_location="cpu", weights_only=True)
-    model.load_state_dict(ck["model"])
-    return scores(model, val, ck["stats"])
+    return dest / "best.pt"
+
+
+def validation_tracks(checkpoints, val, device, tau_v=None):
+    model = EchoAV(val.dataset, val.dim).to(device)
+    tracks = []
+    for path in checkpoints:
+        ck = torch.load(path, map_location="cpu", weights_only=True)
+        model.load_state_dict(ck["model"])
+        tracks.append(scores(model, val, ck["stats"], tau_v))
+    return tracks
 
 
 def save_json(path, obj):
@@ -156,12 +164,16 @@ def main():
         parser.error("Batch size exceeds training set size")
     dest.mkdir(parents=True)
     print(args.dataset, torch.cuda.get_device_name(device) if device.type == "cuda" else device)
-    tracks = [fit(train, val, args, seed, device, dest / f"seed{seed}") for seed in args.seeds]
-    calibration = calibrate_cwc(val, tracks)
-    save_json(dest / "cwc.json", dict(dataset=args.dataset, seeds=args.seeds,
-              epochs=args.epochs, batch_size=args.batch_size, jso=DEFAULTS[args.dataset],
-              fit_ids=sorted(set(train.ids + val.ids)), **calibration))
-    print(f"Validation CWC threshold {calibration['tau']} saved to {dest / 'cwc.json'}")
+    paths = [fit(train, val, args, s, device, dest / f"seed{s}") for s in args.seeds]
+    # Freeze the vote threshold before computing the guarded CWC tracks.
+    vote = calibrate(val, validation_tracks(paths, val, device))
+    tau_v = vote["tau"]
+    final = calibrate(val, validation_tracks(paths, val, device, tau_v))
+    save_json(dest / "cwc.json", dict(
+        dataset=args.dataset, seeds=args.seeds, epochs=args.epochs, batch_size=args.batch_size,
+        occupancy_temperature=TEMPERATURE[args.dataset], fit_ids=sorted(set(train.ids + val.ids)),
+        tau_v=tau_v, vote_curve=vote["curve"], **final))
+    print(f"Validation thresholds  vote {tau_v}  CWC {final['tau']}  saved to {dest / 'cwc.json'}")
 
 
 if __name__ == "__main__":

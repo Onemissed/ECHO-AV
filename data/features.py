@@ -4,8 +4,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-
-BENCH, UNAV, AVE = DATASETS = ("OV-AVEBench", "OV-UnAV", "AVE-OV")
+from .splits import AVE, BENCH, DATASETS, SPLITS, UNAV, check_split
 
 
 def read(path):
@@ -13,7 +12,7 @@ def read(path):
 
 
 def features(probe, dataset, split):
-    if dataset not in DATASETS or split not in ("train", "val", "test"):
+    if dataset not in DATASETS or split not in SPLITS:
         raise ValueError((dataset, split))
     prefix = "" if dataset == BENCH else dataset.replace("-", "_") + "_"
     suffix = "val_win" if dataset == BENCH and split == "val" else split
@@ -35,6 +34,8 @@ def features(probe, dataset, split):
         raise ValueError("OV-UnAV feature and text extraction IDs differ")
     if dataset == AVE and raw.get("extraction") != bank.get("extraction"):
         raise ValueError("AVE-OV feature and text extraction settings differ")
+    if dataset != BENCH:
+        check_split(raw, dataset, split)
     return raw, bank
 
 

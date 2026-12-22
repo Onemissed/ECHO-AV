@@ -1,0 +1,12 @@
+-r ../requirements.txt
+setuptools==80.9.0
+torchvision==0.23.0
+torchaudio==2.8.0
+av==17.0.0
+Pillow==11.3.0
+timm==1.0.22
+iopath==0.1.10
+einops==0.8.2
+ftfy==6.3.1
+regex==2026.2.28
+pytorchvideo @ git+https://github.com/facebookresearch/pytorchvideo.git@2ac6ed361309cb25144636ad82dd8bd6a4970e0c

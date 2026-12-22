@@ -1,16 +1,10 @@
 """Joint Separation and Occupancy (JSO) objective for ECHO-AV."""
-import math
-
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 
-DEFAULTS = {
-    "OV-AVEBench": dict(alpha=0.05, temperature=0.01, beta=0.75),
-    "OV-UnAV": dict(alpha=0.05, temperature=0.01, beta=0.75),
-    "AVE-OV": dict(alpha=0.40, temperature=0.04, beta=0.50),
-}
+TEMPERATURE = {"OV-AVEBench": 0.01, "OV-UnAV": 0.01, "AVE-OV": 0.04}
 
 
 def select_track(z, category):
@@ -19,7 +13,7 @@ def select_track(z, category):
 
 
 def separation_terms(track, active, valid):
-    """Signed separation across clips and inside mixed clips, before video CE."""
+    """Signed separation across clips and inside mixed clips."""
     # Each clip with a nonempty group gets equal weight within that group.
     pos = active * valid
     neg = (1 - active) * valid
@@ -70,38 +64,28 @@ def multiscale_occupancy_loss(z, valid, category, active, temperature):
     return torch.stack(losses).mean()
 
 
+@torch.no_grad()
+def separation_target(z, g, valid, category):
+    """For a pure background clip, pick one hard negative by a temporal vote."""
+    n = valid.sum()
+    mean = g.masked_fill(~valid, 0).sum() / n
+    var = (g - mean).masked_fill(~valid, 0).square().sum() / (n - 1).clamp_min(1)
+    logits = (g - mean) / (var.clamp_min(1e-20).sqrt() + 1e-8) / 0.25
+    weight = logits.masked_fill(~valid, -torch.inf).softmax(1)
+    vote = (weight.unsqueeze(-1) * z).sum(1)
+    return torch.where(category != z.size(-1), category, vote.argmax(1))
+
+
 class JSO(nn.Module):
-    """Joint Separation and Occupancy (JSO) objective."""
+    """Equal weights for signed separation and occupancy, with one anchor."""
 
     def __init__(self, dataset):
         super().__init__()
-        self.log_tau_cls = nn.Parameter(torch.tensor(math.log(0.07)))
-        self.alpha = DEFAULTS[dataset]["alpha"]
-        self.temperature = DEFAULTS[dataset]["temperature"]
-        self.beta = DEFAULTS[dataset]["beta"]
-
-    def signed_separation_loss(self, z, g, valid, category, active):
-        """Signed Separation Loss, including the classification term."""
-        # Training uses batch statistics and temperature 0.25.
-        n = valid.sum()
-        mean = g.masked_fill(~valid, 0).sum() / n
-        var = (g - mean).masked_fill(~valid, 0).square().sum() / (n - 1).clamp_min(1)
-        logits = (g - mean) / (var.clamp_min(1e-20).sqrt() + 1e-8) / 0.25
-        weight = logits.masked_fill(~valid, -torch.inf).softmax(1)
-        vote = (weight.unsqueeze(-1) * z).sum(1)
-
-        bg = z.size(-1)
-        temperature = self.log_tau_cls.clamp(-5, 0).exp()
-        ce = F.cross_entropy(vote / temperature, category, ignore_index=bg, reduction="sum")
-        ce = ce / (category != bg).sum().clamp_min(1)
-
-        # Select one rival for the whole background clip. Keep the track differentiable.
-        selected = torch.where(category != bg, category, vote.detach().argmax(1))
-        track = select_track(z, selected)
-        return separation_terms(track, active, valid) + self.alpha * ce
+        self.temperature = TEMPERATURE[dataset]
 
     def forward(self, z, g, valid, category, active, anchor):
-        sep = self.signed_separation_loss(z, g, valid, category, active)
+        # Only the discrete choice is detached. Both losses backpropagate through z.
+        target = separation_target(z, g, valid, category)
+        sep = separation_terms(select_track(z, target), active, valid)
         occ = multiscale_occupancy_loss(z, valid, category, active, self.temperature)
-        # Joint Separation and Occupancy (JSO) objective (eq:objective). Add the anchor once.
-        return (1 - self.beta) * sep + self.beta * occ + anchor
+        return 0.5 * sep + 0.5 * occ + anchor
